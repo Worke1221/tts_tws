@@ -15,3 +15,34 @@ mos_*/
 rtf_wavs/
 TTS_weights/
 FPGA_demo_TTS/test_data/
+
+# Experiment results and generated reports
+*.csv
+*.json
+*.txt
+*.bak
+*.bak2
+*.before_denorm_patch
+
+results/
+kd_results/
+manifests/
+generated_mem/
+cim_tts_reports/
+cim_tts_asic_reports/
+dequant_test_wavs/
+rtf_end_to_end_abcd_final/
+mse_mae_before_after_kd_details/
+same_vocoder_acoustic_kd_eval/
+
+# Quantized/generated deployment folders
+deploy_hifigan*/
+hifigan_*_kd*/
+hifigan_int4*/
+hifigan_ternary*/
+hifigan_binary*/
+joint_binary_tws*/
+end_to_end*/
+full_project_tts_quant_kd/
+code_release_tts_quant_kd/
+tts_ternary_hardware_package/
