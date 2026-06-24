@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pth
+*.pt
+*.wav
+*.zip
+*.npy
+*.npz
+
+checkpoints*/
+generated_wavs*/
+dequant_quality_wavs*/
+e2e_wavs*/
+mos_*/
+rtf_wavs/
+TTS_weights/
+FPGA_demo_TTS/test_data/
