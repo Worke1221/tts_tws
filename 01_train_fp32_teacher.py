@@ -1,0 +1,229 @@
+# 01_train_fp32_teacher.py
+
+import os
+import torch
+from torch.utils.data import DataLoader, random_split
+from tqdm import tqdm
+
+from config_tts import Config
+from data_libritts import (
+    preprocess_libritts,
+    LibriTTSDataset,
+    collate_fn,
+    vocab_size
+)
+from fastspeech2_model import FastSpeech2Acoustic
+from losses_tts import masked_mse
+
+
+def train():
+    config = Config()
+    config.vocab_size = vocab_size()
+    device = config.device
+
+    print("=" * 70)
+    print("STEP 1: Train FP32 FastSpeech2 Teacher")
+    print("=" * 70)
+    print(f"Device: {device}")
+    print(f"Dataset root: {config.LIBRITTS_ROOT}")
+    print(f"Split: {config.SPLIT}")
+    print(f"Vocab size: {config.vocab_size}")
+
+    # ---------------- DATA ----------------
+    metadata = preprocess_libritts(
+        config,
+        split=config.SPLIT,
+        max_utts=config.MAX_UTTS,
+        force_rebuild=False
+    )
+
+    dataset = LibriTTSDataset(metadata, config=config)
+
+    if len(dataset) == 0:
+        raise RuntimeError("Dataset is empty. Check LibriTTS path and transcript files.")
+
+    print(f"Dataset size: {len(dataset)}")
+
+    # ---------------- Split ----------------
+    # For normal training, use 90/10 train/val.
+    # For overfit debugging with MAX_UTTS=1, use the same sample for train and val.
+    if len(dataset) == 1:
+        train_set = dataset
+        val_set = dataset
+        print("Overfit mode: using the same 1 utterance for train and validation.")
+    else:
+        val_size = max(1, int(0.1 * len(dataset)))
+        train_size = len(dataset) - val_size
+
+        if train_size <= 0:
+            train_size = len(dataset)
+            val_size = len(dataset)
+
+        train_set, val_set = random_split(
+            dataset,
+            [train_size, val_size],
+            generator=torch.Generator().manual_seed(1234)
+        )
+
+    print(f"Train size: {len(train_set)}")
+    print(f"Val size:   {len(val_set)}")
+
+    # ---------------- Loaders ----------------
+    train_loader = DataLoader(
+        train_set,
+        batch_size=config.batch_size,
+        shuffle=True,
+        collate_fn=collate_fn,
+        num_workers=config.NUM_WORKERS,
+        pin_memory=torch.cuda.is_available(),
+        drop_last=False
+    )
+
+    val_loader = DataLoader(
+        val_set,
+        batch_size=config.batch_size,
+        shuffle=False,
+        collate_fn=collate_fn,
+        num_workers=config.NUM_WORKERS,
+        pin_memory=torch.cuda.is_available(),
+        drop_last=False
+    )
+
+    # ---------------- Model ----------------
+    model = FastSpeech2Acoustic(
+        config,
+        vocab_size=config.vocab_size
+    ).to(device)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=config.learning_rate,
+        weight_decay=1e-6
+    )
+
+    best_loss = float("inf")
+    no_improve = 0
+
+    # ---------------- Training Loop ----------------
+    for epoch in range(1, config.teacher_epochs + 1):
+        model.train()
+        total_loss = 0.0
+
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch}")
+
+        for batch in pbar:
+            text_ids = batch["text_ids"].to(device)
+            duration = batch["duration"].to(device)
+            text_mask = batch["text_mask"].to(device)
+            text_pad_mask = batch["text_pad_mask"].to(device)
+            mel = batch["mel"].to(device)
+            mel_mask = batch["mel_mask"].to(device)
+
+            mel_max_len = mel.size(1)
+
+            optimizer.zero_grad(set_to_none=True)
+
+            mel_pred, dur_pred = model(
+                text_ids=text_ids,
+                duration=duration,
+                mel_max_len=mel_max_len,
+                text_mask=text_mask,
+                text_pad_mask=text_pad_mask
+            )
+
+            mel_loss = masked_mse(mel_pred, mel, mel_mask)
+            dur_loss = masked_mse(dur_pred, duration.float(), text_mask)
+
+            loss = mel_loss + 0.1 * dur_loss
+
+            loss.backward()
+
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(),
+                config.grad_clip_thresh
+            )
+
+            optimizer.step()
+
+            total_loss += loss.item()
+
+            pbar.set_postfix({
+                "loss": f"{loss.item():.4f}",
+                "mel": f"{mel_loss.item():.4f}",
+                "dur": f"{dur_loss.item():.4f}"
+            })
+
+        avg_train = total_loss / max(1, len(train_loader))
+
+        # ---------------- Validation ----------------
+        model.eval()
+        val_total = 0.0
+        val_mel_total = 0.0
+        val_dur_total = 0.0
+
+        with torch.no_grad():
+            for batch in val_loader:
+                text_ids = batch["text_ids"].to(device)
+                duration = batch["duration"].to(device)
+                text_mask = batch["text_mask"].to(device)
+                text_pad_mask = batch["text_pad_mask"].to(device)
+                mel = batch["mel"].to(device)
+                mel_mask = batch["mel_mask"].to(device)
+
+                mel_max_len = mel.size(1)
+
+                mel_pred, dur_pred = model(
+                    text_ids=text_ids,
+                    duration=duration,
+                    mel_max_len=mel_max_len,
+                    text_mask=text_mask,
+                    text_pad_mask=text_pad_mask
+                )
+
+                mel_loss = masked_mse(mel_pred, mel, mel_mask)
+                dur_loss = masked_mse(dur_pred, duration.float(), text_mask)
+                loss = mel_loss + 0.1 * dur_loss
+
+                val_total += loss.item()
+                val_mel_total += mel_loss.item()
+                val_dur_total += dur_loss.item()
+
+        val_avg = val_total / max(1, len(val_loader))
+        val_mel_avg = val_mel_total / max(1, len(val_loader))
+        val_dur_avg = val_dur_total / max(1, len(val_loader))
+
+        print()
+        print(f"Epoch {epoch}")
+        print(f"Train Loss: {avg_train:.5f}")
+        print(f"Val Loss:   {val_avg:.5f}")
+        print(f"Val Mel:    {val_mel_avg:.5f}")
+        print(f"Val Dur:    {val_dur_avg:.5f}")
+
+        # ---------------- Checkpoint ----------------
+        if val_avg < best_loss:
+            best_loss = val_avg
+            no_improve = 0
+
+            torch.save({
+                "model": model.state_dict(),
+                "config": vars(config),
+                "vocab_size": config.vocab_size,
+                "epoch": epoch,
+                "loss": val_avg
+            }, "fastspeech2_teacher_fp32.pth")
+
+            print("Saved best model: fastspeech2_teacher_fp32.pth")
+
+        else:
+            no_improve += 1
+            print(f"No improvement: {no_improve}/{config.patience}")
+
+            if no_improve >= config.patience:
+                print("Early stopping triggered.")
+                break
+
+    print("Training done.")
+
+
+if __name__ == "__main__":
+    train()
