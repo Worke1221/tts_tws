@@ -46,3 +46,11 @@ end_to_end*/
 full_project_tts_quant_kd/
 code_release_tts_quant_kd/
 tts_ternary_hardware_package/
+FOUND_DB_PATH
+
+# Local temporary file
+FOUND_DB_PATH
+
+# FPGA demo compiled binaries
+FPGA_demo_TTS/tts_throughput
+FPGA_demo_TTS/tts_fpga_demo
